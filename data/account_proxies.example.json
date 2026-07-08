@@ -1,0 +1,5 @@
+{
+  "main": "http://user:pass@host:port",
+  "farm1": "http://user:pass@host2:port",
+  "farm2": "http://user:pass@host3:port"
+}
