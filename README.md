@@ -67,7 +67,7 @@ UI co cac tab, dung theo dung thu tu nay:
 
 1. `Dashboard` - tong quan so account con hoat dong, job dang chay, so file da crawl va cac loi tat hay dung.
 2. `Tai khoan & Proxy` - them/sua cookie account, dong bo tu `.env`, xem trang thai tung account va sua proxy ngay trong bang.
-3. `Crawl` - search bang cookie GraphQL theo tu khoa hoac lay timeline theo username.
+3. `Crawl` - chon nguon `Cookie GraphQL` hoac `Official X API`, sau do search theo tu khoa hoac lay timeline theo username.
 4. `Files` - xem nhanh noi dung cac file JSONL da crawl trong `data/`.
 5. `Sort` - sap xep file JSONL theo luot thich/luot xem/tong tuong tac; mac dinh loc bo dong nhay cam/rui ro tuoi truoc khi xep hang.
 

@@ -109,6 +109,13 @@ def int_between(value: Any, name: str, low: int, high: int) -> int:
     return number
 
 
+def crawl_source(value: Any) -> str:
+    source = str(value or "cookie_graphql").strip()
+    if source not in {"cookie_graphql", "official_api"}:
+        raise ValueError("Invalid crawl source.")
+    return source
+
+
 @dataclass
 class Job:
     id: str
@@ -511,16 +518,17 @@ class Handler(BaseHTTPRequestHandler):
         query = str(data.get("query") or "").strip()
         if not query:
             raise ValueError("Query is required.")
+        source = crawl_source(data.get("source"))
         product = str(data.get("product") or "Latest")
-        if product not in {"Latest", "Top", "Media"}:
-            raise ValueError("Invalid product.")
         limit = int_between(data.get("limit", 50), "limit", 1, 10000)
         output = data.get("output") or f"data/x_ui_search_{timestamp_slug()}.jsonl"
         output_path = workspace_path(str(output))
 
-        job = STATE.start_job(
-            "Cookie search",
-            module_command(
+        if source == "cookie_graphql":
+            if product not in {"Latest", "Top", "Media"}:
+                raise ValueError("Invalid product.")
+            label = "Cookie search"
+            command = module_command(
                 "src.x_cookie_scrape",
                 "search",
                 "--query",
@@ -531,32 +539,67 @@ class Handler(BaseHTTPRequestHandler):
                 str(limit),
                 "--output",
                 str(output_path),
-            ),
-        )
+            )
+        else:
+            sort_order = {"Latest": "recency", "Top": "relevancy"}.get(product)
+            if not sort_order:
+                raise ValueError("Official API search supports only Latest or Top.")
+            label = "Official API search"
+            command = module_command(
+                "src.x_api_official",
+                "search",
+                "--query",
+                query,
+                "--sort-order",
+                sort_order,
+                "--limit",
+                str(limit),
+                "--output",
+                str(output_path),
+            )
+
+        job = STATE.start_job(label, command)
         self.send_json({"job": job.snapshot(include_log=True), "output": display_path(output_path)})
 
     def handle_user_posts(self, data: dict[str, Any]) -> None:
         username = str(data.get("username") or "").strip().lstrip("@")
         if not username:
             raise ValueError("Username is required.")
+        source = crawl_source(data.get("source"))
         limit = int_between(data.get("limit", 50), "limit", 1, 10000)
         output = data.get("output") or f"data/x_ui_user_{username}_{timestamp_slug()}.jsonl"
         output_path = workspace_path(str(output))
 
-        command = module_command(
-            "src.x_cookie_scrape",
-            "user-posts",
-            "--username",
-            username,
-            "--limit",
-            str(limit),
-            "--output",
-            str(output_path),
-        )
-        if data.get("include_replies"):
-            command.append("--include-replies")
+        if source == "cookie_graphql":
+            label = "Cookie user posts"
+            command = module_command(
+                "src.x_cookie_scrape",
+                "user-posts",
+                "--username",
+                username,
+                "--limit",
+                str(limit),
+                "--output",
+                str(output_path),
+            )
+            if data.get("include_replies"):
+                command.append("--include-replies")
+        else:
+            label = "Official API user posts"
+            command = module_command(
+                "src.x_api_official",
+                "user-posts",
+                "--username",
+                username,
+                "--limit",
+                str(limit),
+                "--output",
+                str(output_path),
+            )
+            if not data.get("include_replies"):
+                command.extend(["--exclude", "replies"])
 
-        job = STATE.start_job("User posts", command)
+        job = STATE.start_job(label, command)
         self.send_json({"job": job.snapshot(include_log=True), "output": display_path(output_path)})
 
     def handle_sort(self, data: dict[str, Any]) -> None:
@@ -1227,13 +1270,18 @@ INDEX_HTML = r"""<!doctype html>
       <section id="crawl" class="tab">
         <div class="grid">
           <div class="panel">
-            <h2>Cookie Search</h2>
+            <h2>Search</h2>
             <div class="hint">Điền từ khóa/câu tìm kiếm vào ô <strong>Query</strong> bên dưới (đây là nơi nhập nội dung muốn crawl, ví dụ hot trend). Kết quả sẽ ghi ra file JSONL ở ô <strong>Output JSONL</strong>.</div>
+            <label for="searchSource">Source</label>
+            <select id="searchSource">
+              <option value="cookie_graphql" selected>Cookie GraphQL</option>
+              <option value="official_api">Official X API</option>
+            </select>
             <label for="searchQuery">Query</label>
             <textarea id="searchQuery">(AI OR tech OR startup OR programming OR software) lang:en min_faves:50</textarea>
             <div class="row">
               <div>
-                <label for="searchProduct">Product</label>
+                <label for="searchProduct">Mode</label>
                 <select id="searchProduct">
                   <option>Latest</option>
                   <option selected>Top</option>
@@ -1253,11 +1301,17 @@ INDEX_HTML = r"""<!doctype html>
               <button id="goCheckAccounts">Kiểm tra tài khoản / proxy</button>
             </div>
             <div class="hint">Search writes streaming JSONL, so rows appear while the job is still running.</div>
+            <div class="hint" id="searchSourceHint">Cookie GraphQL supports Latest, Top, and Media. Official X API supports Latest and Top.</div>
           </div>
 
           <div class="panel">
             <h2>User Timeline</h2>
             <div class="hint">Lấy bài đăng của một tài khoản X cụ thể theo username (không cần dấu @).</div>
+            <label for="userSource">Source</label>
+            <select id="userSource">
+              <option value="cookie_graphql" selected>Cookie GraphQL</option>
+              <option value="official_api">Official X API</option>
+            </select>
             <label for="userName">Username</label>
             <input id="userName" placeholder="XDevelopers">
             <div class="row">
@@ -1277,6 +1331,7 @@ INDEX_HTML = r"""<!doctype html>
             <div class="actions">
               <button class="primary" id="runUserPosts">Run user posts</button>
             </div>
+            <div class="hint" id="userSourceHint">Official X API uses your Bearer token from `X_BEARER_TOKEN`.</div>
           </div>
         </div>
         <div id="crawlStatus" class="status"></div>
@@ -1675,6 +1730,7 @@ INDEX_HTML = r"""<!doctype html>
 
     async function startSearch() {
       const data = await post("/api/crawl-search", {
+        source: byId("searchSource").value,
         query: byId("searchQuery").value,
         product: byId("searchProduct").value,
         limit: byId("searchLimit").value,
@@ -1688,6 +1744,7 @@ INDEX_HTML = r"""<!doctype html>
 
     async function startUserPosts() {
       const data = await post("/api/user-posts", {
+        source: byId("userSource").value,
         username: byId("userName").value,
         limit: byId("userLimit").value,
         output: byId("userOutput").value,
@@ -1798,12 +1855,38 @@ INDEX_HTML = r"""<!doctype html>
       return /\s/.test(text) ? `"${text.replaceAll('"', '\\"')}"` : text;
     }
 
+    function syncSearchSourceUi() {
+      const source = byId("searchSource").value;
+      const product = byId("searchProduct");
+      const hint = byId("searchSourceHint");
+      const mediaOption = Array.from(product.options).find(option => option.value === "Media");
+      if (mediaOption) mediaOption.disabled = source === "official_api";
+      if (source === "official_api" && product.value === "Media") {
+        product.value = "Latest";
+      }
+      hint.textContent = source === "official_api"
+        ? "Official X API supports Latest and Top. Media is Cookie GraphQL only."
+        : "Cookie GraphQL supports Latest, Top, and Media. Search writes streaming JSONL while the job is running.";
+    }
+
+    function syncUserSourceUi() {
+      const source = byId("userSource").value;
+      const hint = byId("userSourceHint");
+      hint.textContent = source === "official_api"
+        ? "Official X API uses your Bearer token from X_BEARER_TOKEN."
+        : "Cookie GraphQL uses the account pool from the Tai khoan & Proxy tab.";
+    }
+
     document.querySelectorAll("nav button").forEach(btn => btn.onclick = () => switchTab(btn.dataset.tab));
+    byId("searchSource").onchange = syncSearchSourceUi;
+    byId("userSource").onchange = syncUserSourceUi;
     byId("runSearch").onclick = () => startSearch().catch(err => setStatus("crawlStatus", err.message));
     byId("quickViVideo").onclick = () => {
       byId("searchQuery").value = '(video OR capcut OR premiere OR "làm video" OR "dựng video") lang:vi min_faves:5 -filter:replies';
       byId("searchProduct").value = "Latest";
       byId("searchOutput").value = "data/x_video_hot_vi.jsonl";
+      byId("searchSource").value = "cookie_graphql";
+      syncSearchSourceUi();
     };
     byId("goCheckAccounts").onclick = () => {
       switchTab("accounts");
@@ -1857,6 +1940,8 @@ INDEX_HTML = r"""<!doctype html>
     loadFiles().catch(() => {});
     loadJobs().catch(() => {});
     loadDashboard().catch(() => {});
+    syncSearchSourceUi();
+    syncUserSourceUi();
     pingServer();
     setInterval(pingServer, 10000);
   </script>
