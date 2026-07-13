@@ -44,6 +44,7 @@ from .account_pool import (
     upsert_cookie_account,
     set_account_proxy,
 )
+from .dedup import DedupDB
 
 
 def positive_int(raw: str) -> int:
@@ -133,6 +134,47 @@ async def apply_proxy_config(api: API, config_path: Path) -> list[tuple[str, str
     return await sync_account_proxies(api, proxy_map)
 
 
+def _extract_media(tweet: Tweet) -> list[dict[str, Any]]:
+    """Extract media items (photos, videos, GIFs) from a twscrape Tweet."""
+    items: list[dict[str, Any]] = []
+    raw_media = getattr(tweet, "media", None)
+    if raw_media is None:
+        return items
+
+    # twscrape exposes .photos, .videos, .animatedGif on the tweet
+    photos = getattr(tweet, "photos", None) or []
+    for photo in photos:
+        url = getattr(photo, "url", None) or ""
+        if url:
+            items.append({"type": "photo", "url": url})
+
+    videos = getattr(tweet, "videos", None) or []
+    for video in videos:
+        variants: list[dict[str, Any]] = []
+        for v in getattr(video, "variants", None) or []:
+            variants.append({
+                "url": getattr(v, "url", ""),
+                "content_type": getattr(v, "contentType", ""),
+                "bitrate": getattr(v, "bitrate", 0) or 0,
+            })
+        items.append({
+            "type": "video",
+            "url": getattr(video, "url", "") or (variants[0]["url"] if variants else ""),
+            "variants": variants,
+            "duration_ms": getattr(video, "duration", None),
+        })
+
+    gifs = getattr(tweet, "animatedGif", None)
+    if gifs:
+        gif_list = gifs if isinstance(gifs, list) else [gifs]
+        for gif in gif_list:
+            url = getattr(gif, "url", "") or ""
+            if url:
+                items.append({"type": "animated_gif", "url": url})
+
+    return items
+
+
 def tweet_to_row(tweet: Tweet) -> dict[str, Any]:
     user = tweet.user
     author = {
@@ -167,9 +209,11 @@ def tweet_to_row(tweet: Tweet) -> dict[str, Any]:
         "conversation_id": tweet.conversationIdStr,
         "url": tweet.url,
         "possibly_sensitive": tweet.possibly_sensitive,
+        "media": _extract_media(tweet),
         "author": author,
         "source": "cookie_graphql",
     }
+
 
 
 async def iter_search_rows(
@@ -177,9 +221,15 @@ async def iter_search_rows(
     query: str,
     limit: int,
     product: str,
+    dedup_db: DedupDB | None = None,
 ) -> AsyncIterable[dict[str, Any]]:
     emitted = 0
     async for tweet in api.search(query, limit=limit, kv={"product": product}):
+        if dedup_db is not None:
+            tid = str(tweet.id)
+            if dedup_db.is_seen(tid):
+                continue
+            dedup_db.mark_seen([tid], query=query)
         yield tweet_to_row(tweet)
         emitted += 1
         if emitted >= limit:
@@ -191,6 +241,7 @@ async def iter_user_post_rows(
     username: str,
     limit: int,
     include_replies: bool,
+    dedup_db: DedupDB | None = None,
 ) -> AsyncIterable[dict[str, Any]]:
     username = username.lstrip("@")
     user = await api.user_by_login(username)
@@ -204,6 +255,11 @@ async def iter_user_post_rows(
 
     emitted = 0
     async for tweet in tweets:
+        if dedup_db is not None:
+            tid = str(tweet.id)
+            if dedup_db.is_seen(tid):
+                continue
+            dedup_db.mark_seen([tid], query=f"user:{username}")
         yield tweet_to_row(tweet)
         emitted += 1
         if emitted >= limit:
@@ -239,6 +295,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Search tab on X.",
     )
     search.add_argument("--output", type=Path, help="Output JSONL path. Defaults to stdout.")
+    search.add_argument("--dedup", action="store_true",
+                        help="Skip tweet IDs already in data/seen_ids.db.")
 
     user_posts = subparsers.add_parser("user-posts", help="Posts from one username.")
     user_posts.add_argument("--username", required=True, help="X username, with or without @.")
@@ -249,6 +307,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Include replies; default is timeline posts only.",
     )
     user_posts.add_argument("--output", type=Path, help="Output JSONL path. Defaults to stdout.")
+    user_posts.add_argument("--dedup", action="store_true",
+                            help="Skip tweet IDs already in data/seen_ids.db.")
 
     setup = subparsers.add_parser(
         "setup-cookies",
@@ -355,14 +415,20 @@ async def async_main(args: argparse.Namespace) -> int:
     try:
         await ensure_any_accounts(api)
 
+        dedup_db: DedupDB | None = DedupDB() if getattr(args, "dedup", False) else None
+        if dedup_db is not None:
+            print(f"Dedup enabled — {dedup_db.count()} IDs already seen.", file=sys.stderr)
+
         if args.command == "search":
-            rows = iter_search_rows(api, args.query, args.limit, args.product)
+            rows = iter_search_rows(api, args.query, args.limit, args.product,
+                                    dedup_db=dedup_db)
         elif args.command == "user-posts":
             rows = iter_user_post_rows(
                 api,
                 username=args.username,
                 limit=args.limit,
                 include_replies=args.include_replies,
+                dedup_db=dedup_db,
             )
         else:  # pragma: no cover
             raise RuntimeError(f"Unknown command {args.command}")

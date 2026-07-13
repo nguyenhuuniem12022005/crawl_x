@@ -1,0 +1,10 @@
+.git
+.venv
+.venv-win
+__pycache__
+*.pyc
+*.pyo
+.env
+data/*.jsonl
+data/*.db
+data/media/

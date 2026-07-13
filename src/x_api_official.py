@@ -26,6 +26,11 @@ except ImportError:  # pragma: no cover - helpful when running without deps.
     def load_dotenv() -> bool:
         return False
 
+try:
+    from .dedup import DedupDB
+except ImportError:  # pragma: no cover
+    DedupDB = None  # type: ignore[assignment,misc]
+
 
 API_BASE_URL = "https://api.x.com/2"
 DEFAULT_TWEET_FIELDS = ",".join(
@@ -39,6 +44,17 @@ DEFAULT_TWEET_FIELDS = ",".join(
         "conversation_id",
         "referenced_tweets",
         "possibly_sensitive",
+        "attachments",
+    ]
+)
+DEFAULT_MEDIA_FIELDS = ",".join(
+    [
+        "media_key",
+        "type",
+        "url",
+        "preview_image_url",
+        "variants",
+        "duration_ms",
     ]
 )
 DEFAULT_USER_FIELDS = ",".join(
@@ -146,12 +162,14 @@ def iter_recent_search(
     since_id: str | None,
     until_id: str | None,
     sort_order: str,
+    dedup_db: "DedupDB | None" = None,
 ) -> Iterable[dict[str, Any]]:
     params: dict[str, Any] = {
         "query": query,
         "tweet.fields": DEFAULT_TWEET_FIELDS,
+        "media.fields": DEFAULT_MEDIA_FIELDS,
         "user.fields": DEFAULT_USER_FIELDS,
-        "expansions": "author_id",
+        "expansions": "author_id,attachments.media_keys",
         "start_time": start_time,
         "end_time": end_time,
         "since_id": since_id,
@@ -166,6 +184,8 @@ def iter_recent_search(
         page_size=page_size,
         min_page_size=10,
         max_page_size=100,
+        dedup_db=dedup_db,
+        query=query,
     )
 
 
@@ -177,11 +197,13 @@ def iter_user_posts(
     exclude: list[str],
     start_time: str | None,
     end_time: str | None,
+    dedup_db: "DedupDB | None" = None,
 ) -> Iterable[dict[str, Any]]:
     params: dict[str, Any] = {
         "tweet.fields": DEFAULT_TWEET_FIELDS,
+        "media.fields": DEFAULT_MEDIA_FIELDS,
         "user.fields": DEFAULT_USER_FIELDS,
-        "expansions": "author_id",
+        "expansions": "author_id,attachments.media_keys",
         "exclude": ",".join(exclude) if exclude else None,
         "start_time": start_time,
         "end_time": end_time,
@@ -194,6 +216,8 @@ def iter_user_posts(
         page_size=page_size,
         min_page_size=5,
         max_page_size=100,
+        dedup_db=dedup_db,
+        query=f"user:{user_id}",
     )
 
 
@@ -205,6 +229,8 @@ def iter_paginated_posts(
     page_size: int,
     min_page_size: int,
     max_page_size: int,
+    dedup_db: "DedupDB | None" = None,
+    query: str = "",
 ) -> Iterable[dict[str, Any]]:
     emitted = 0
     next_token: str | None = None
@@ -221,12 +247,26 @@ def iter_paginated_posts(
         users_by_id = {
             user["id"]: user for user in payload.get("includes", {}).get("users", [])
         }
+        media_by_key = {
+            media["media_key"]: media
+            for media in payload.get("includes", {}).get("media", [])
+            if "media_key" in media
+        }
 
         for post in posts:
             row = dict(post)
+            if dedup_db is not None:
+                tid = str(row.get("id", ""))
+                if tid and dedup_db.is_seen(tid):
+                    continue
+                if tid:
+                    dedup_db.mark_seen([tid], query=query)
             author = users_by_id.get(row.get("author_id"))
             if author:
                 row["author"] = author
+            media = media_for_post(row, media_by_key)
+            if media:
+                row["media"] = media
             yield row
             emitted += 1
             if emitted >= limit:
@@ -235,6 +275,46 @@ def iter_paginated_posts(
         next_token = payload.get("meta", {}).get("next_token")
         if not next_token:
             return
+
+
+def media_for_post(
+    post: dict[str, Any],
+    media_by_key: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Normalize X API media objects to the JSONL shape used by the downloader."""
+    media_keys = (post.get("attachments") or {}).get("media_keys") or []
+    items: list[dict[str, Any]] = []
+    for media_key in media_keys:
+        raw = media_by_key.get(media_key)
+        if not raw:
+            continue
+        media_type = str(raw.get("type") or "")
+        if media_type == "photo":
+            url = raw.get("url") or raw.get("preview_image_url") or ""
+            if url:
+                items.append({"type": "photo", "url": url})
+        elif media_type in {"video", "animated_gif"}:
+            variants: list[dict[str, Any]] = []
+            for variant in raw.get("variants") or []:
+                if not isinstance(variant, dict):
+                    continue
+                variants.append(
+                    {
+                        "url": variant.get("url", ""),
+                        "content_type": variant.get("content_type", ""),
+                        "bitrate": variant.get("bit_rate", 0) or 0,
+                    }
+                )
+            fallback_url = raw.get("url") or raw.get("preview_image_url") or ""
+            items.append(
+                {
+                    "type": media_type,
+                    "url": fallback_url,
+                    "variants": variants,
+                    "duration_ms": raw.get("duration_ms"),
+                }
+            )
+    return items
 
 
 def write_jsonl(rows: Iterable[dict[str, Any]], output: Path | None) -> int:
@@ -277,6 +357,8 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("--since-id")
     search.add_argument("--until-id")
     search.add_argument("--sort-order", choices=["recency", "relevancy"], default="recency")
+    search.add_argument("--dedup", action="store_true",
+                        help="Skip tweet IDs already in data/seen_ids.db.")
 
     user_posts = subparsers.add_parser("user-posts", help="Posts authored by one user.")
     target = user_posts.add_mutually_exclusive_group(required=True)
@@ -290,6 +372,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Exclude replies and/or retweets. Can be passed more than once.",
     )
+    user_posts.add_argument("--dedup", action="store_true",
+                            help="Skip tweet IDs already in data/seen_ids.db.")
 
     return parser
 
@@ -317,6 +401,11 @@ def main() -> int:
     )
 
     try:
+        dedup_db = None
+        if getattr(args, "dedup", False) and DedupDB is not None:
+            dedup_db = DedupDB()
+            print(f"Dedup enabled — {dedup_db.count()} IDs already seen.", file=sys.stderr)
+
         if args.command == "search":
             rows = iter_recent_search(
                 client=client,
@@ -328,6 +417,7 @@ def main() -> int:
                 since_id=args.since_id,
                 until_id=args.until_id,
                 sort_order=args.sort_order,
+                dedup_db=dedup_db,
             )
         elif args.command == "user-posts":
             user_id = args.user_id or get_user_id(client, args.username)
@@ -339,6 +429,7 @@ def main() -> int:
                 exclude=args.exclude,
                 start_time=args.start_time,
                 end_time=args.end_time,
+                dedup_db=dedup_db,
             )
         else:  # pragma: no cover - argparse prevents this branch.
             raise RuntimeError(f"Unknown command {args.command}")

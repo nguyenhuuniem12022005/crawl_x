@@ -43,6 +43,7 @@ from .account_pool import (
     set_account_proxy,
     upsert_cookie_account,
 )
+from .dedup import DedupDB
 
 try:
     from twscrape import API
@@ -377,6 +378,17 @@ def reset_accounts_db() -> dict[str, Any]:
     return {"removed": existed, "path": display_path(path)}
 
 
+def get_dedup_count() -> int:
+    """Return number of tweet IDs stored in seen_ids.db, or 0 if not yet created."""
+    try:
+        db = DedupDB()
+        count = db.count()
+        db.close()
+        return count
+    except Exception:
+        return 0
+
+
 async def save_cookie_account(
     username: str,
     auth_token: str,
@@ -459,6 +471,8 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/accounts":
                 rows = asyncio.run(fetch_accounts_status())
                 self.send_json({"accounts": rows})
+            elif parsed.path == "/api/dedup-count":
+                self.send_json({"count": get_dedup_count()})
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
         except Exception as exc:
@@ -478,6 +492,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_sort(data)
             elif parsed.path == "/api/account-action":
                 self.handle_account_action(data)
+            elif parsed.path == "/api/ollama-score":
+                self.handle_ollama_score(data)
+            elif parsed.path == "/api/download-media":
+                self.handle_download_media(data)
             elif parsed.path.startswith("/api/jobs/") and parsed.path.endswith("/stop"):
                 parts = parsed.path.strip("/").split("/")
                 job = STATE.stop_job(parts[2])
@@ -540,6 +558,8 @@ class Handler(BaseHTTPRequestHandler):
                 "--output",
                 str(output_path),
             )
+            if data.get("dedup"):
+                command.append("--dedup")
         else:
             sort_order = {"Latest": "recency", "Top": "relevancy"}.get(product)
             if not sort_order:
@@ -557,6 +577,8 @@ class Handler(BaseHTTPRequestHandler):
                 "--output",
                 str(output_path),
             )
+            if data.get("dedup"):
+                command.append("--dedup")
 
         job = STATE.start_job(label, command)
         self.send_json({"job": job.snapshot(include_log=True), "output": display_path(output_path)})
@@ -584,6 +606,8 @@ class Handler(BaseHTTPRequestHandler):
             )
             if data.get("include_replies"):
                 command.append("--include-replies")
+            if data.get("dedup"):
+                command.append("--dedup")
         else:
             label = "Official API user posts"
             command = module_command(
@@ -598,6 +622,8 @@ class Handler(BaseHTTPRequestHandler):
             )
             if not data.get("include_replies"):
                 command.extend(["--exclude", "replies"])
+            if data.get("dedup"):
+                command.append("--dedup")
 
         job = STATE.start_job(label, command)
         self.send_json({"job": job.snapshot(include_log=True), "output": display_path(output_path)})
@@ -607,7 +633,7 @@ class Handler(BaseHTTPRequestHandler):
         output = data.get("output") or f"data/{input_path.stem}_safe_sorted.jsonl"
         output_path = workspace_path(str(output))
         mode = str(data.get("mode") or "likes_views")
-        if mode not in {"likes_views", "views_likes", "total", "engagement", "newest", "oldest", "retweets"}:
+        if mode not in {"likes_views", "views_likes", "total", "engagement", "newest", "oldest", "retweets", "ai_score"}:
             raise ValueError("Invalid sort mode.")
         limit_value = data.get("limit")
         limit = None
@@ -616,6 +642,43 @@ class Handler(BaseHTTPRequestHandler):
 
         result = sort_jsonl(input_path, output_path, mode, limit)
         self.send_json({"result": result})
+
+    def handle_ollama_score(self, data: dict[str, Any]) -> None:
+        input_path = workspace_path(str(data.get("input") or ""), must_exist=True)
+        output = data.get("output") or f"data/{input_path.stem}_scored.jsonl"
+        output_path = workspace_path(str(output))
+        model = str(data.get("model") or os.getenv("OLLAMA_MODEL", "llama3")).strip()
+        topic = str(data.get("topic") or "interesting content").strip()
+        concurrency = int_between(data.get("concurrency", 3), "concurrency", 1, 20)
+        base_url = str(data.get("base_url") or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")).rstrip("/")
+
+        label = f"Ollama score ({model})"
+        command = module_command(
+            "src.x_ollama_score",
+            "--input", str(input_path),
+            "--output", str(output_path),
+            "--model", model,
+            "--topic", topic,
+            "--concurrency", str(concurrency),
+            "--base-url", base_url,
+        )
+        job = STATE.start_job(label, command)
+        self.send_json({"job": job.snapshot(include_log=True), "output": display_path(output_path)})
+
+    def handle_download_media(self, data: dict[str, Any]) -> None:
+        input_path = workspace_path(str(data.get("input") or ""), must_exist=True)
+        concurrency = int_between(data.get("concurrency", 4), "concurrency", 1, 20)
+        media_dir = workspace_path(str(data.get("media_dir") or "data/media"))
+
+        label = f"Download media: {input_path.name}"
+        command = module_command(
+            "src.x_media_download",
+            "--input", str(input_path),
+            "--media-dir", str(media_dir),
+            "--concurrency", str(concurrency),
+        )
+        job = STATE.start_job(label, command)
+        self.send_json({"job": job.snapshot(include_log=True)})
 
     def handle_account_action(self, data: dict[str, Any]) -> None:
         action = str(data.get("action") or "")
@@ -1219,6 +1282,7 @@ INDEX_HTML = r"""<!doctype html>
       <button data-tab="crawl"><span class="nav-icon">&#128269;</span>2. Crawl (tìm bài)</button>
       <button data-tab="files"><span class="nav-icon">&#128193;</span>3. Files (xem)</button>
       <button data-tab="sort"><span class="nav-icon">&#8645;</span>4. Sort (sắp xếp)</button>
+      <button data-tab="ai-score"><span class="nav-icon">&#129302;</span>5. AI Score (Ollama)</button>
     </nav>
     <main>
       <section id="dashboard" class="tab active">
@@ -1241,6 +1305,10 @@ INDEX_HTML = r"""<!doctype html>
           </div>
           <div class="stat-card" id="statFiles">
             <div class="stat-label">File JSONL đã crawl</div>
+            <div class="stat-value">–</div>
+          </div>
+          <div class="stat-card" id="statDedup">
+            <div class="stat-label">ID đã dedup (seen_ids.db)</div>
             <div class="stat-value">–</div>
           </div>
         </div>
@@ -1295,6 +1363,10 @@ INDEX_HTML = r"""<!doctype html>
             </div>
             <label for="searchOutput">Output JSONL</label>
             <input id="searchOutput" value="data/x_ui_search.jsonl">
+            <label class="checkbox">
+              <input id="searchDedup" type="checkbox" checked>
+              Bỏ qua tweet đã crawl (Dedup)
+            </label>
             <div class="actions">
               <button class="primary" id="runSearch">Run search</button>
               <button id="quickViVideo">Fill video VI query</button>
@@ -1327,6 +1399,10 @@ INDEX_HTML = r"""<!doctype html>
             <label class="checkbox">
               <input id="includeReplies" type="checkbox">
               Include replies
+            </label>
+            <label class="checkbox">
+              <input id="userDedup" type="checkbox" checked>
+              Bỏ qua tweet đã crawl (Dedup)
             </label>
             <div class="actions">
               <button class="primary" id="runUserPosts">Run user posts</button>
@@ -1363,6 +1439,7 @@ INDEX_HTML = r"""<!doctype html>
                 <option value="retweets">Retweets, then likes</option>
                 <option value="newest">Newest first</option>
                 <option value="oldest">Oldest first</option>
+                <option value="ai_score">AI Score (Ollama)</option>
               </select>
             </div>
             <div>
@@ -1450,9 +1527,57 @@ INDEX_HTML = r"""<!doctype html>
             <button id="refreshFiles">Refresh files</button>
             <button class="primary" id="previewFile">Preview</button>
           </div>
+          <div style="margin-top:14px;border-top:1px solid var(--line);padding-top:14px">
+            <div class="hint"><strong>Tải media từ file này</strong> — ảnh, GIF, video sẽ lưu vào <code>data/media/&lt;tweet_id&gt;/</code>.</div>
+            <div class="row" style="margin-top:8px">
+              <div>
+                <label for="mediaConcurrency">Song song</label>
+                <input id="mediaConcurrency" type="number" min="1" max="20" value="4" style="max-width:80px">
+              </div>
+            </div>
+            <div class="actions">
+              <button id="downloadMedia">&#128247; Tải media</button>
+            </div>
+          </div>
         </div>
         <div id="fileStatus" class="status"></div>
         <div id="filePreview"></div>
+      </section>
+
+      <section id="ai-score" class="tab">
+        <div class="panel">
+          <h2>&#129302; AI Score — Ollama</h2>
+          <div class="hint">Chấm điểm từng bài trong file JSONL bằng model Ollama local. Kết quả ghi thêm field <code>ai_score</code> (0–1) và <code>ai_reason</code> vào từng dòng.</div>
+          <div class="hint">Yêu cầu: Ollama đang chạy tại <code>http://localhost:11434</code> và đã pull model (vd: <code>ollama pull llama3</code>).</div>
+          <div class="row">
+            <div>
+              <label for="scoreInput">Input JSONL</label>
+              <input id="scoreInput" list="jsonlFiles" value="data/x_ui_search.jsonl">
+            </div>
+            <div>
+              <label for="scoreOutput">Output JSONL</label>
+              <input id="scoreOutput" value="data/x_ui_search_scored.jsonl">
+            </div>
+          </div>
+          <div class="row">
+            <div>
+              <label for="scoreModel">Ollama model</label>
+              <input id="scoreModel" value="llama3" placeholder="llama3">
+            </div>
+            <div>
+              <label for="scoreConcurrency">Song song</label>
+              <input id="scoreConcurrency" type="number" min="1" max="20" value="3">
+            </div>
+          </div>
+          <label for="scoreTopic">Topic / chủ đề tham chiếu</label>
+          <input id="scoreTopic" value="AI tools and technology" placeholder="AI tools, crypto, sports...">
+          <label for="scoreBaseUrl">Ollama URL</label>
+          <input id="scoreBaseUrl" value="http://localhost:11434">
+          <div class="actions">
+            <button class="primary" id="runScore">&#129302; Chấm điểm bằng AI</button>
+          </div>
+          <div id="scoreStatus" class="status"></div>
+        </div>
       </section>
 
       <datalist id="jsonlFiles"></datalist>
@@ -1734,7 +1859,8 @@ INDEX_HTML = r"""<!doctype html>
         query: byId("searchQuery").value,
         product: byId("searchProduct").value,
         limit: byId("searchLimit").value,
-        output: byId("searchOutput").value
+        output: byId("searchOutput").value,
+        dedup: byId("searchDedup").checked
       });
       setStatus("crawlStatus", `Started ${data.job.id}\nOutput: ${data.output}`);
       state.selectedJob = data.job.id;
@@ -1748,9 +1874,38 @@ INDEX_HTML = r"""<!doctype html>
         username: byId("userName").value,
         limit: byId("userLimit").value,
         output: byId("userOutput").value,
-        include_replies: byId("includeReplies").checked
+        include_replies: byId("includeReplies").checked,
+        dedup: byId("userDedup").checked
       });
       setStatus("crawlStatus", `Started ${data.job.id}\nOutput: ${data.output}`);
+      state.selectedJob = data.job.id;
+      await loadJobs();
+      await selectJob(data.job.id);
+    }
+
+    async function runOllamaScore() {
+      const data = await post("/api/ollama-score", {
+        input: byId("scoreInput").value,
+        output: byId("scoreOutput").value,
+        model: byId("scoreModel").value,
+        topic: byId("scoreTopic").value,
+        concurrency: byId("scoreConcurrency").value,
+        base_url: byId("scoreBaseUrl").value
+      });
+      setStatus("scoreStatus", `Started ${data.job.id}\nOutput: ${data.output}`);
+      state.selectedJob = data.job.id;
+      await loadJobs();
+      await selectJob(data.job.id);
+    }
+
+    async function downloadMediaFromFile() {
+      const inputPath = byId("previewInput").value;
+      if (!inputPath) { setStatus("fileStatus", "Chọn file trước."); return; }
+      const data = await post("/api/download-media", {
+        input: inputPath,
+        concurrency: byId("mediaConcurrency").value
+      });
+      setStatus("fileStatus", `Started ${data.job.id} — media sẽ lưu vào data/media/`);
       state.selectedJob = data.job.id;
       await loadJobs();
       await selectJob(data.job.id);
@@ -1909,8 +2064,19 @@ INDEX_HTML = r"""<!doctype html>
     byId("resetSetup").onclick = () => accountAction("reset_setup").catch(err => setStatus("accountStatus", err.message));
     byId("refreshFiles").onclick = () => loadFiles().then(files => setStatus("fileStatus", `Loaded ${files.length} JSONL files.`)).catch(err => setStatus("fileStatus", err.message));
     byId("previewFile").onclick = () => previewFile().catch(err => setStatus("fileStatus", err.message));
+    byId("downloadMedia").onclick = () => downloadMediaFromFile().catch(err => setStatus("fileStatus", err.message));
+    byId("runScore").onclick = () => runOllamaScore().catch(err => setStatus("scoreStatus", err.message));
     byId("refreshJobs").onclick = () => loadJobs();
     byId("stopJob").onclick = () => stopSelectedJob().catch(err => byId("jobLog").textContent = err.message);
+
+    // Load dedup count on dashboard
+    async function loadDedupCount() {
+      try {
+        const data = await api("/api/dedup-count");
+        setStatValue("statDedup", data.count.toLocaleString());
+      } catch (_) {}
+    }
+    loadDedupCount().catch(() => {});
 
     function isTabActive(name) {
       const el = byId(name);

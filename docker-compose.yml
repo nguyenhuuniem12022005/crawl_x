@@ -1,0 +1,42 @@
+version: "3.9"
+
+services:
+  # -----------------------------------------------------------------------
+  # Web UI — quan ly account/proxy, chay crawl qua giao dien
+  # Truy cap: http://localhost:8765
+  # -----------------------------------------------------------------------
+  crawl-x-ui:
+    build: .
+    container_name: crawl-x-ui
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./data:/app/data       # JSONL output, accounts.db, media/
+    env_file:
+      - .env
+    restart: unless-stopped
+    command: ["python", "-m", "src.x_crawl_ui", "--host", "0.0.0.0", "--port", "8765"]
+
+  # -----------------------------------------------------------------------
+  # Headless runner daemon — chay crawl dinh ky theo RUNNER_CRON trong .env
+  # Kich hoat: docker compose --profile runner up -d
+  # -----------------------------------------------------------------------
+  crawl-x-runner:
+    build: .
+    container_name: crawl-x-runner
+    profiles:
+      - runner
+    volumes:
+      - ./data:/app/data
+    env_file:
+      - .env
+    restart: unless-stopped
+    command:
+      - python
+      - -m
+      - src.x_runner
+      - --daemon
+      - --run-now
+      - --config-from-env
+      - --log
+      - data/runner.log

@@ -18,6 +18,16 @@ from typing import Any, Iterable
 
 DEFAULT_INPUT = Path("data/x_video_hot_vi.jsonl")
 DEFAULT_OUTPUT = Path("data/x_video_hot_vi_safe_sorted.jsonl")
+SORT_MODES = {
+    "likes_views",
+    "views_likes",
+    "total",
+    "engagement",
+    "newest",
+    "oldest",
+    "retweets",
+    "ai_score",
+}
 
 SENSITIVE_TERMS = {
     "18+",
@@ -103,15 +113,74 @@ def write_jsonl(rows: Iterable[dict[str, Any]], path: Path) -> int:
     return count
 
 
-def sort_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return sorted(
-        rows,
-        key=lambda row: (
+def sort_rows(
+    rows: list[dict[str, Any]],
+    mode: str = "likes_views",
+) -> list[dict[str, Any]]:
+    reverse = mode != "oldest"
+    if mode == "ai_score":
+        return sorted(
+            rows,
+            key=lambda row: (
+                float(row.get("ai_score") or 0.0),
+                metric(row, "like_count"),
+                metric(row, "impression_count"),
+                row.get("created_at") or "",
+            ),
+            reverse=reverse,
+        )
+    if mode == "views_likes":
+        key = lambda row: (
+            metric(row, "impression_count"),
+            metric(row, "like_count"),
+            row.get("created_at") or "",
+        )
+    elif mode == "total":
+        key = lambda row: (
+            metric(row, "like_count")
+            + metric(row, "impression_count")
+            + metric(row, "retweet_count")
+            + metric(row, "reply_count")
+            + metric(row, "quote_count")
+            + metric(row, "bookmark_count"),
             metric(row, "like_count"),
             metric(row, "impression_count"),
             row.get("created_at") or "",
-        ),
-        reverse=True,
+        )
+    elif mode == "engagement":
+        key = lambda row: (
+            metric(row, "like_count")
+            + metric(row, "retweet_count")
+            + metric(row, "reply_count")
+            + metric(row, "quote_count")
+            + metric(row, "bookmark_count"),
+            metric(row, "like_count"),
+            metric(row, "impression_count"),
+            row.get("created_at") or "",
+        )
+    elif mode in {"newest", "oldest"}:
+        key = lambda row: (
+            row.get("created_at") or "",
+            metric(row, "like_count"),
+            metric(row, "impression_count"),
+        )
+    elif mode == "retweets":
+        key = lambda row: (
+            metric(row, "retweet_count"),
+            metric(row, "like_count"),
+            metric(row, "impression_count"),
+            row.get("created_at") or "",
+        )
+    else:
+        key = lambda row: (
+            metric(row, "like_count"),
+            metric(row, "impression_count"),
+            row.get("created_at") or "",
+        )
+    return sorted(
+        rows,
+        key=key,
+        reverse=reverse,
     )
 
 
@@ -121,6 +190,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument(
+        "--mode",
+        choices=sorted(SORT_MODES),
+        default="likes_views",
+        help="Ranking mode (default: likes_views).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Keep only the top N rows after filtering and sorting. 0 keeps all rows.",
+    )
     return parser
 
 
@@ -130,14 +211,17 @@ def main() -> int:
     try:
         rows = load_jsonl(args.input)
         safe_rows = [row for row in rows if not is_risky_sensitive(row)]
-        count = write_jsonl(sort_rows(safe_rows), args.output)
+        sorted_rows = sort_rows(safe_rows, args.mode)
+        if args.limit > 0:
+            sorted_rows = sorted_rows[:args.limit]
+        count = write_jsonl(sorted_rows, args.output)
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    skipped = len(rows) - count
+    skipped = len(rows) - len(safe_rows)
     print(
-        f"Wrote {count} sorted row(s) to {args.output}. "
+        f"Wrote {count} sorted row(s) to {args.output} using mode={args.mode}. "
         f"Skipped {skipped} potentially sensitive row(s).",
         file=sys.stderr,
     )
