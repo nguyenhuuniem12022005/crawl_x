@@ -110,7 +110,7 @@ async def step_crawl(
 
     else:
         from twscrape import API as TwscrapeAPI
-        from .account_pool import DEFAULT_ACCOUNTS_DB, sync_accounts_from_env, load_proxy_map
+        from .account_pool import DEFAULT_ACCOUNTS_DB, sync_accounts_from_env, load_proxy_map, load_login_accounts_from_env
         from .x_cookie_scrape import iter_search_rows, write_jsonl_stream, make_api, ensure_any_accounts
 
         accounts_db = ROOT / DEFAULT_ACCOUNTS_DB
@@ -118,6 +118,11 @@ async def step_crawl(
         api = make_api(accounts_db)
         proxy_map = load_proxy_map()
         await sync_accounts_from_env(api, proxy_map=proxy_map)
+
+        # Log if login-based accounts were detected
+        login_accounts = load_login_accounts_from_env()
+        if login_accounts:
+            log.info("Detected %d login account(s) from X_ACCOUNT_* env vars — auto-login enabled.", len(login_accounts))
 
         try:
             await ensure_any_accounts(api)

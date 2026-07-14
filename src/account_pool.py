@@ -85,17 +85,94 @@ def load_accounts_from_env() -> dict[str, tuple[str, str]]:
     return accounts
 
 
+def load_login_accounts_from_env() -> dict[str, tuple[str, str, str, str]]:
+    """Load username -> (username, password, email, email_password) from
+    X_ACCOUNT_<NAME>=username:password:email:email_password in .env.
+
+    This allows twscrape to login automatically instead of requiring
+    manually-copied browser cookies."""
+    accounts: dict[str, tuple[str, str, str, str]] = {}
+
+    for key, value in os.environ.items():
+        match = re.fullmatch(r"X_ACCOUNT_(.+)", key, flags=re.IGNORECASE)
+        if not match or not value.strip():
+            continue
+
+        parts = value.strip().split(":")
+        if len(parts) < 2:
+            continue  # Need at least username:password (or email:password)
+
+        x_username = parts[0].strip()
+        x_password = parts[1].strip()
+        x_email = parts[2].strip() if len(parts) > 2 else x_username
+        x_email_password = ":".join(parts[3:]).strip() if len(parts) > 3 else "_"
+
+        if x_username and x_password:
+            pool_name = match.group(1).lower()
+            accounts[pool_name] = (x_username, x_password, x_email, x_email_password)
+
+    return accounts
+
+
 async def sync_accounts_from_env(
     api: API,
     proxy_map: dict[str, str] | None = None,
 ) -> list[str]:
     proxy_map = proxy_map or {}
     synced: list[str] = []
+
+    # 1. Cookie-based accounts (existing)
     for username, (auth_token, ct0) in load_accounts_from_env().items():
         cookies = cookies_header(auth_token, ct0)
         proxy = proxy_map.get(username)
         await upsert_cookie_account(api, username, cookies, proxy=proxy)
         synced.append(username)
+
+    # 2. Login-based accounts (new: username/password)
+    login_synced = await sync_login_accounts_from_env(api, proxy_map=proxy_map)
+    synced.extend(login_synced)
+
+    return synced
+
+
+async def sync_login_accounts_from_env(
+    api: API,
+    proxy_map: dict[str, str] | None = None,
+) -> list[str]:
+    """Add login-based accounts from X_ACCOUNT_<NAME> env vars and run
+    login_all() to let twscrape obtain fresh cookies automatically."""
+    proxy_map = proxy_map or {}
+    synced: list[str] = []
+    login_accounts = load_login_accounts_from_env()
+
+    if not login_accounts:
+        return synced
+
+    for pool_name, (username, password, email, email_password) in login_accounts.items():
+        existing = await api.pool.get_account(username)
+        proxy = proxy_map.get(pool_name) or proxy_map.get(username)
+        if existing is None:
+            await api.pool.add_account(
+                username=username,
+                password=password,
+                email=email,
+                email_password=email_password,
+                proxy=proxy,
+            )
+        else:
+            # Update credentials if they changed
+            existing.password = password
+            existing.email = email
+            existing.email_password = email_password
+            if proxy is not None:
+                existing.proxy = proxy
+            await api.pool.save(existing)
+        synced.append(username)
+
+    # Auto-login all accounts that are not yet active
+    if synced:
+        await api.pool.login_all()
+
     return synced
 
 

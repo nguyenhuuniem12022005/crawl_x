@@ -1,8 +1,27 @@
+# Environment
 .env
+
+# Python
 .venv/
 .venv-win/
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+.Python
+
+# Runtime data (tự sinh khi chạy)
 data/accounts.db
 data/account_proxies.json
 data/*.jsonl
+data/*.log
+data/seen_ids.db
+data/media/
+data/analyze.py
+accounts.db
+
+# Tài liệu riêng tư
+*.docx
+
+# Docker
+.dockerignore

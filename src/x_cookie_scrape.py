@@ -38,9 +38,11 @@ from .account_pool import (
     cookies_header,
     list_accounts,
     load_accounts_from_env,
+    load_login_accounts_from_env,
     load_proxy_map,
     sync_account_proxies,
     sync_accounts_from_env,
+    sync_login_accounts_from_env,
     upsert_cookie_account,
     set_account_proxy,
 )
@@ -80,7 +82,8 @@ def cookie_header_from_env() -> tuple[str, str]:
     if not accounts:
         raise RuntimeError(
             "Missing cookies. Set X_AUTH_TOKEN_<NAME> and X_CT0_<NAME> in .env "
-            "(e.g. X_AUTH_TOKEN_MAIN, X_CT0_MAIN), or legacy X_AUTH_TOKEN + X_CT0."
+            "(e.g. X_AUTH_TOKEN_MAIN, X_CT0_MAIN), or use X_ACCOUNT_<NAME>=user:pass:email:emailpass "
+            "for auto-login, or legacy X_AUTH_TOKEN + X_CT0."
         )
 
     preferred = os.getenv("X_COOKIE_USERNAME", "").strip().lower()
@@ -110,7 +113,8 @@ async def ensure_any_accounts(api: API) -> None:
     if not accounts:
         raise RuntimeError(
             "No accounts available. Add one via the UI 'Add Cookie Account' panel, "
-            "the `add-account` CLI command, or X_AUTH_TOKEN_<NAME>/X_CT0_<NAME> in .env."
+            "the `add-account` / `add-login-account` CLI command, "
+            "X_AUTH_TOKEN_<NAME>/X_CT0_<NAME>, or X_ACCOUNT_<NAME>=user:pass:email:emailpass in .env."
         )
 
     active = [account for account in accounts if account.active]
@@ -118,7 +122,8 @@ async def ensure_any_accounts(api: API) -> None:
         names = ", ".join(account.username for account in accounts)
         raise RuntimeError(
             f"All accounts are inactive ({names}). Cookies may be missing/expired "
-            "or rejected by X (401). Update cookies via UI/add-account and try again."
+            "or rejected by X (401). Update cookies via UI/add-account, "
+            "or use X_ACCOUNT_<NAME> for auto-login, and try again."
         )
 
 
@@ -141,14 +146,14 @@ def _extract_media(tweet: Tweet) -> list[dict[str, Any]]:
     if raw_media is None:
         return items
 
-    # twscrape exposes .photos, .videos, .animatedGif on the tweet
-    photos = getattr(tweet, "photos", None) or []
+    # twscrape exposes .photos, .videos, .animated on the tweet.media object
+    photos = getattr(raw_media, "photos", None) or []
     for photo in photos:
         url = getattr(photo, "url", None) or ""
         if url:
             items.append({"type": "photo", "url": url})
 
-    videos = getattr(tweet, "videos", None) or []
+    videos = getattr(raw_media, "videos", None) or []
     for video in videos:
         variants: list[dict[str, Any]] = []
         for v in getattr(video, "variants", None) or []:
@@ -164,11 +169,11 @@ def _extract_media(tweet: Tweet) -> list[dict[str, Any]]:
             "duration_ms": getattr(video, "duration", None),
         })
 
-    gifs = getattr(tweet, "animatedGif", None)
+    gifs = getattr(raw_media, "animated", None)
     if gifs:
         gif_list = gifs if isinstance(gifs, list) else [gifs]
         for gif in gif_list:
-            url = getattr(gif, "url", "") or ""
+            url = getattr(gif, "url", "") or (gif.variants[0].url if getattr(gif, "variants", None) else "")
             if url:
                 items.append({"type": "animated_gif", "url": url})
 
@@ -347,6 +352,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Proxy URL. Omit to clear proxy for this account.",
     )
 
+    add_login = subparsers.add_parser(
+        "add-login-account",
+        help="Add an account using username/password (twscrape auto-login).",
+    )
+    add_login.add_argument("--username", required=True, help="X username.")
+    add_login.add_argument("--password", required=True, help="X password.")
+    add_login.add_argument("--email", required=True, help="Email linked to X account.")
+    add_login.add_argument("--email-password", required=True, help="Email password.")
+    add_login.add_argument(
+        "--proxy",
+        help="Proxy for this account, e.g. http://user:pass@host:port",
+    )
+
+    subparsers.add_parser(
+        "login-all",
+        help="Run twscrape login_all() to activate accounts added via username/password.",
+    )
+
     return parser
 
 
@@ -396,6 +419,32 @@ async def async_main(args: argparse.Namespace) -> int:
             print(f"Set proxy for '{args.username}'.", file=sys.stderr)
         else:
             print(f"Cleared proxy for '{args.username}'.", file=sys.stderr)
+        return 0
+
+    if args.command == "add-login-account":
+        existing = await api.pool.get_account(args.username)
+        if existing is None:
+            await api.pool.add_account(
+                username=args.username,
+                password=args.password,
+                email=args.email,
+                email_password=args.email_password,
+                proxy=args.proxy,
+            )
+        else:
+            existing.password = args.password
+            existing.email = args.email
+            existing.email_password = args.email_password
+            if args.proxy:
+                existing.proxy = args.proxy
+            await api.pool.save(existing)
+        print(f"Saved login account '{args.username}'. Run 'login-all' to activate.", file=sys.stderr)
+        return 0
+
+    if args.command == "login-all":
+        print("Running login_all() — twscrape will attempt to login all inactive accounts...", file=sys.stderr)
+        await api.pool.login_all()
+        print("Done. Use 'list-accounts' to check status.", file=sys.stderr)
         return 0
 
     synced = await ensure_env_accounts(api, args.proxy_config)
